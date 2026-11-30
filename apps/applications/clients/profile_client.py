@@ -1,14 +1,14 @@
-"""Synchronous HTTP client for querying student academic eligibility in profile microservice."""
+"""Synchronous HTTP client for student data from the Profile microservice."""
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import Any
 import uuid
+from typing import Any
 
-from django.conf import settings
 import httpx
+from django.conf import settings
 
 from apps.applications.exceptions import (
     ConsentMissingError,
@@ -42,9 +42,15 @@ class ProfileServiceClient:
             backoff_factor: Multiplier for exponential backoff between retries.
             client: Optional pre-configured httpx.Client instance.
         """
-        raw_url = base_url or getattr(settings, "PROFILE_SERVICE_URL", "http://profile:8000")
+        raw_url = base_url or getattr(
+            settings, "PROFILE_SERVICE_URL", "http://profile:8000"
+        )
         self.base_url = str(raw_url).rstrip("/")
-        self.token = token if token is not None else getattr(settings, "INTERNAL_SERVICE_TOKEN", "")
+        self.token = (
+            token
+            if token is not None
+            else getattr(settings, "INTERNAL_SERVICE_TOKEN", "")
+        )
         self.timeout = timeout
         self.max_retries = max_retries
         self.backoff_factor = backoff_factor
@@ -54,7 +60,11 @@ class ProfileServiceClient:
             self._owns_client = False
         else:
             limits = httpx.Limits(max_keepalive_connections=10, max_connections=20)
-            self._client = httpx.Client(timeout=self.timeout, limits=limits)
+            self._client = httpx.Client(
+                timeout=self.timeout,
+                limits=limits,
+                trust_env=False,
+            )
             self._owns_client = True
 
     def close(self) -> None:
@@ -93,10 +103,11 @@ class ProfileServiceClient:
             }
 
         Raises:
-            StudentProfileNotFoundError: Student does not exist in profile service (404).
+            StudentProfileNotFoundError: Student does not exist in Profile service.
             ConsentMissingError: Student has not accepted Habeas Data consent.
             StudentNotEligibleError: Student is not eligible (semester outside 6-10).
-            ProfileServiceUnavailableError: Service returned 5xx, timed out, or connection failed.
+            ProfileServiceUnavailableError: Service returned 5xx, timed out, or
+                the connection failed.
         """
         url = f"{self.base_url}/api/v1/profiles/internal/{student_id}/eligibility"
         auth_token = token if token is not None else self.token
@@ -117,7 +128,8 @@ class ProfileServiceClient:
                 if response.status_code >= 500:
                     if attempt < self.max_retries:
                         logger.warning(
-                            "Profile service returned status %d on attempt %d/%d; retrying...",
+                            "Profile service returned status %d on attempt %d/%d; "
+                            "retrying...",
                             response.status_code,
                             attempt + 1,
                             total_attempts,
@@ -129,11 +141,16 @@ class ProfileServiceClient:
                     )
                 # Success or client-side error (4xx) - do not retry 4xx
                 break
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.TransportError) as exc:
+            except (
+                httpx.TimeoutException,
+                httpx.NetworkError,
+                httpx.TransportError,
+            ) as exc:
                 last_exception = exc
                 if attempt < self.max_retries:
                     logger.warning(
-                        "Network error connecting to profile service on attempt %d/%d: %s; retrying...",
+                        "Network error connecting to Profile service on attempt "
+                        "%d/%d: %s; retrying...",
                         attempt + 1,
                         total_attempts,
                         exc,
@@ -141,7 +158,8 @@ class ProfileServiceClient:
                     time.sleep(self.backoff_factor * (2**attempt))
                     continue
                 raise ProfileServiceUnavailableError(
-                    f"Profile service communication error after {total_attempts} attempts: {exc}"
+                    "Profile service communication error after "
+                    f"{total_attempts} attempts: {exc}"
                 ) from exc
 
         if response is None:
@@ -150,11 +168,13 @@ class ProfileServiceClient:
             )
 
         if response.status_code == 404:
-            raise StudentProfileNotFoundError("Student profile not found for the specified user.")
+            raise StudentProfileNotFoundError(
+                "Student profile not found for the specified user."
+            )
 
         if response.status_code in (401, 403):
             raise ProfileServiceUnavailableError(
-                "Application microservice is unauthorized to access profile eligibility."
+                "Application service is unauthorized to access Profile eligibility."
             )
 
         if response.status_code != 200:
@@ -186,7 +206,58 @@ class ProfileServiceClient:
             or not (6 <= int(current_semester) <= 10)
         ):
             raise StudentNotEligibleError(
-                f"Student in semester {current_semester} is not academically eligible (semesters 6-10 required)."
+                f"Student in semester {current_semester} is not academically "
+                "eligible (semesters 6-10 required)."
             )
 
         return data
+
+    def get_company_contact(
+        self,
+        company_id: uuid.UUID | str,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve company contact channels from the protected internal endpoint."""
+        url = f"{self.base_url}/api/v1/profiles/internal/companies/{company_id}/contact"
+        auth_token = token if token is not None else self.token
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
+
+        try:
+            response = self._client.get(url, headers=headers)
+        except (
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.TransportError,
+        ) as exc:
+            raise ProfileServiceUnavailableError(
+                f"Profile service communication error: {exc}"
+            ) from exc
+
+        if response.status_code == httpx.codes.NOT_FOUND:
+            raise ProfileServiceUnavailableError(
+                "Company contact details are unavailable."
+            )
+        if response.status_code != httpx.codes.OK:
+            raise ProfileServiceUnavailableError(
+                f"Profile service returned unexpected status {response.status_code}."
+            )
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ProfileServiceUnavailableError(
+                "Profile service returned invalid JSON response."
+            ) from exc
+
+        contact_info = data.get("contact_info") if isinstance(data, dict) else None
+        if not isinstance(contact_info, dict):
+            raise ProfileServiceUnavailableError(
+                "Profile service returned invalid company contact data."
+            )
+
+        return {
+            "business_name": data.get("business_name"),
+            **contact_info,
+        }
