@@ -11,6 +11,7 @@ class Application(models.Model):
         PENDING = "PENDING", "Pending"
         ACCEPTED = "ACCEPTED", "Accepted"
         REJECTED = "REJECTED", "Rejected"
+        CANCELLED = "CANCELLED", "Cancelled"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     student_id = models.UUIDField(db_index=True)
@@ -36,9 +37,18 @@ class Application(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=("student_id", "challenge_id"),
+                condition=~models.Q(status="CANCELLED"),
                 name="unique_active_student_challenge_application",
             )
         ]
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self._initial_status: str = self.status
+
+    def mark_status_synced(self) -> None:
+        """Record the current persisted status after save for transition tracking."""
+        self._initial_status = self.status
 
     def __str__(self) -> str:
         return f"{self.student_id} -> {self.challenge_id} ({self.status})"
