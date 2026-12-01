@@ -19,6 +19,10 @@ from apps.applications.clients.challenge_client import (
     get_challenge_service_client,
 )
 from apps.applications.clients.profile_client import ProfileServiceClient
+from apps.applications.events import (
+    build_accepted_event_contacts,
+    get_event_dispatcher,
+)
 from apps.applications.exceptions import (
     ChallengeNotFoundError,
     ChallengeNotOpenError,
@@ -31,13 +35,54 @@ from apps.applications.exceptions import (
 from apps.applications.models import Application
 from apps.applications.serializers import (
     ApplicationCreateSerializer,
+    ApplicationDetailSerializer,
+    ApplicationRejectSerializer,
     ApplicationResponseSerializer,
     StudentApplicationDetailSerializer,
     StudentApplicationListSerializer,
 )
+from apps.applications.signals import (
+    application_event_context,
+    submit_application_event_async,
+)
 from apps.core.permissions import IsCompanyUser, IsStudentUser
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_user_id(request: Request) -> Any:
+    return getattr(request.user, "id", None) or getattr(request.user, "pk", None)
+
+
+def _extract_bearer_token(request: Request) -> str | None:
+    auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+    if isinstance(auth_header, str) and auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        return token or None
+    return None
+
+
+def _get_owned_challenge_or_error(
+    challenge_client: ChallengeServiceClient,
+    challenge_id: Any,
+    company_id: Any,
+) -> tuple[dict[str, Any] | None, Response | None]:
+    """Verify challenge existence, upstream health, and company ownership."""
+    try:
+        challenge_data = challenge_client.get_challenge_internal(challenge_id)
+    except ChallengeNotFoundError as exc:
+        return None, Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+    except ChallengeServiceUnavailableError as exc:
+        logger.error("Challenge service unavailable during ownership verification: %s", exc)
+        return None, Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+    if str(challenge_data.get("company_id")) != str(company_id):
+        return None, Response(
+            {"detail": "Forbidden: You do not own the challenge for this application."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    return challenge_data, None
 
 
 class UpstreamServiceUnavailable(APIException):
@@ -136,17 +181,174 @@ class StudentApplicationDetailView(APIView):
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 
-class ApplicationCreateView(APIView):
-    """Orchestration controller for submitting a student application.
+class CompanyApplicationListView(APIView):
+    """List applications submitted to a company-owned challenge with academic profiles."""
 
-    Enforces:
-    - Authentication and STUDENT role (RBAC).
-    - Motivation letter length (50-2000 characters).
-    - Challenge existence and OPEN status in challenge microservice.
-    - Student eligibility and Habeas Data consent in Profile service (RB-02).
-    - Application non-duplicity per student/challenge pair (RB-03).
-    - Atomic DB persistence in db_applications.
-    """
+    permission_classes = [permissions.IsAuthenticated, IsCompanyUser]
+
+    def get_challenge_client(self) -> ChallengeServiceClient:
+        """Obtain the shared Challenge service client."""
+        return get_challenge_service_client()
+
+    def get_profile_client(self) -> ProfileServiceClient:
+        """Obtain a Profile service client."""
+        return ProfileServiceClient()
+
+    def get(
+        self, request: Request, challenge_id: Any, *args: Any, **kwargs: Any
+    ) -> Response:
+        company_id = _extract_user_id(request)
+        if not company_id:
+            return Response(
+                {"detail": "Unable to determine company identity from token."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        _, error_response = _get_owned_challenge_or_error(
+            self.get_challenge_client(),
+            challenge_id,
+            company_id,
+        )
+        if error_response is not None:
+            return error_response
+
+        status_filter = str(request.query_params.get("status", "")).strip().upper()
+        valid_statuses = {choice for choice, _ in Application.Status.choices}
+        if status_filter and status_filter not in valid_statuses:
+            return Response(
+                {"detail": f"Invalid status filter '{status_filter}'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        queryset = Application.objects.filter(challenge_id=challenge_id)
+        if status_filter:
+            queryset = queryset.filter(status=status_filter)
+        applications = list(queryset.order_by("created_at", "id"))
+
+        profile_client = self.get_profile_client()
+        caller_token = _extract_bearer_token(request)
+        student_profiles: dict[str, dict[str, Any]] = {}
+
+        for application in applications:
+            sid = str(application.student_id)
+            if sid in student_profiles:
+                continue
+            try:
+                student_profiles[sid] = profile_client.get_student_public_profile(
+                    application.student_id,
+                    token=caller_token,
+                )
+            except StudentProfileNotFoundError:
+                student_profiles[sid] = {}
+            except ProfileServiceUnavailableError as exc:
+                logger.error(
+                    "Profile service unavailable while listing challenge %s applications: %s",
+                    challenge_id,
+                    exc,
+                )
+                return Response(
+                    {"detail": str(exc)},
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+
+        serialized: list[dict[str, Any]] = []
+        company_contact_cache: dict[str, Any] | None = None
+        for application in applications:
+            sid = str(application.student_id)
+            context: dict[str, Any] = {"student_profile": student_profiles.get(sid, {})}
+            if application.status == Application.Status.ACCEPTED:
+                try:
+                    if company_contact_cache is None:
+                        company_contact_cache = profile_client.get_company_contact(company_id)
+                    context["student_contact"] = profile_client.get_student_contact(
+                        application.student_id
+                    )
+                    context["company_contact"] = company_contact_cache
+                except (StudentProfileNotFoundError, ProfileServiceUnavailableError) as exc:
+                    logger.warning(
+                        "Unable to enrich contact details for accepted application %s: %s",
+                        application.id,
+                        exc,
+                    )
+            serialized.append(ApplicationDetailSerializer(application, context=context).data)
+
+        return Response(serialized, status=status.HTTP_200_OK)
+
+
+class CompanyApplicationReviewView(APIView):
+    """Retrieve a single application review projection for the owning company."""
+
+    permission_classes = [permissions.IsAuthenticated, IsCompanyUser]
+
+    def get_challenge_client(self) -> ChallengeServiceClient:
+        """Obtain the shared Challenge service client."""
+        return get_challenge_service_client()
+
+    def get_profile_client(self) -> ProfileServiceClient:
+        """Obtain a Profile service client."""
+        return ProfileServiceClient()
+
+    def get(
+        self, request: Request, application_id: Any, *args: Any, **kwargs: Any
+    ) -> Response:
+        company_id = _extract_user_id(request)
+        if not company_id:
+            return Response(
+                {"detail": "Unable to determine company identity from token."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        application = Application.objects.filter(pk=application_id).first()
+        if application is None:
+            return Response(
+                {"detail": "Application not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        _, error_response = _get_owned_challenge_or_error(
+            self.get_challenge_client(),
+            application.challenge_id,
+            company_id,
+        )
+        if error_response is not None:
+            return error_response
+
+        profile_client = self.get_profile_client()
+        caller_token = _extract_bearer_token(request)
+        try:
+            student_profile = profile_client.get_student_public_profile(
+                application.student_id,
+                token=caller_token,
+            )
+        except StudentProfileNotFoundError:
+            student_profile = {}
+        except ProfileServiceUnavailableError as exc:
+            logger.error(
+                "Profile service unavailable while reviewing application %s: %s",
+                application.id,
+                exc,
+            )
+            return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+        context: dict[str, Any] = {"student_profile": student_profile}
+        if application.status == Application.Status.ACCEPTED:
+            try:
+                context["student_contact"] = profile_client.get_student_contact(
+                    application.student_id
+                )
+            except (StudentProfileNotFoundError, ProfileServiceUnavailableError) as exc:
+                logger.warning("Unable to enrich student contact during review: %s", exc)
+            try:
+                context["company_contact"] = profile_client.get_company_contact(company_id)
+            except ProfileServiceUnavailableError as exc:
+                logger.warning("Unable to enrich company contact during review: %s", exc)
+
+        serializer = ApplicationDetailSerializer(application, context=context)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+class ApplicationCreateView(APIView):
+    """Orchestration controller for submitting a student application (RB-02 / RB-03)."""
 
     permission_classes = [permissions.IsAuthenticated, IsStudentUser]
 
@@ -166,9 +368,7 @@ class ApplicationCreateView(APIView):
 
         challenge_id = serializer.validated_data["challenge_id"]
         motivation_letter = serializer.validated_data["motivation_letter"]
-        student_id = getattr(request.user, "id", None) or getattr(
-            request.user, "pk", None
-        )
+        student_id = _extract_user_id(request)
 
         if not student_id:
             return Response(
@@ -176,10 +376,12 @@ class ApplicationCreateView(APIView):
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        # 1. Non-duplicity check (RB-03 fast check before remote HTTP calls)
-        if Application.objects.filter(
-            student_id=student_id, challenge_id=challenge_id
-        ).exists():
+        # 1. Non-duplicity check excluding previously CANCELLED attempts (RB-03)
+        if (
+            Application.objects.filter(student_id=student_id, challenge_id=challenge_id)
+            .exclude(status=Application.Status.CANCELLED)
+            .exists()
+        ):
             return Response(
                 {
                     "detail": (
@@ -193,7 +395,7 @@ class ApplicationCreateView(APIView):
         # 2. Challenge service validation: challenge must exist and be OPEN
         challenge_client = self.get_challenge_client()
         try:
-            challenge_client.validate_open_challenge(challenge_id)
+            challenge_data = challenge_client.validate_open_challenge(challenge_id)
         except ChallengeNotFoundError as exc:
             return Response(
                 {"detail": str(exc)},
@@ -237,23 +439,33 @@ class ApplicationCreateView(APIView):
             )
 
         # 4. Atomic database persistence with row-level duplicate guard (RB-03 / Concurrency)
+        company_id = challenge_data.get("company_id") if isinstance(challenge_data, dict) else None
         try:
             with transaction.atomic():
                 if (
                     Application.objects.select_for_update()
                     .filter(student_id=student_id, challenge_id=challenge_id)
+                    .exclude(status=Application.Status.CANCELLED)
                     .exists()
                 ):
                     return Response(
-                        {"detail": "Student has already submitted an active application for this challenge."},
+                        {
+                            "detail": (
+                                "Student has already submitted an active application "
+                                "for this challenge."
+                            )
+                        },
                         status=status.HTTP_409_CONFLICT,
                     )
-                application = Application.objects.create(
-                    student_id=student_id,
-                    challenge_id=challenge_id,
-                    motivation_letter=motivation_letter,
-                    status=Application.Status.PENDING,
-                )
+                with application_event_context(
+                    {"company_id": str(company_id)} if company_id else None
+                ):
+                    application = Application.objects.create(
+                        student_id=student_id,
+                        challenge_id=challenge_id,
+                        motivation_letter=motivation_letter,
+                        status=Application.Status.PENDING,
+                    )
         except IntegrityError:
             return Response(
                 {
@@ -287,7 +499,7 @@ class ApplicationAcceptView(APIView):
         return ProfileServiceClient()
 
     def post(self, request: Request, application_id: Any, *args: Any, **kwargs: Any) -> Response:
-        company_id = getattr(request.user, "id", None) or getattr(request.user, "pk", None)
+        company_id = _extract_user_id(request)
         if not company_id:
             return Response(
                 {"detail": "Unable to determine company identity from token."},
@@ -308,24 +520,21 @@ class ApplicationAcceptView(APIView):
         challenge_id = target_meta["challenge_id"]
         challenge_client = self.get_challenge_client()
 
-        # Verify challenge ownership before acquiring long-lived DB row locks
-        try:
-            challenge_data = challenge_client.get_challenge_internal(challenge_id)
-        except ChallengeNotFoundError as exc:
-            return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
-        except ChallengeServiceUnavailableError as exc:
-            logger.error("Challenge service unavailable during acceptance: %s", exc)
-            return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
-
-        if str(challenge_data.get("company_id")) != str(company_id):
-            return Response(
-                {"detail": "Forbidden: You do not own the challenge for this application."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        challenge_data, error_response = _get_owned_challenge_or_error(
+            challenge_client,
+            challenge_id,
+            company_id,
+        )
+        if error_response is not None:
+            return error_response
 
         if str(challenge_data.get("status", "")).upper() != "OPEN":
             return Response(
-                {"detail": f"Challenge is not OPEN (current status: {challenge_data.get('status')})."},
+                {
+                    "detail": (
+                        f"Challenge is not OPEN (current status: {challenge_data.get('status')})."
+                    )
+                },
                 status=status.HTTP_409_CONFLICT,
             )
 
@@ -357,6 +566,7 @@ class ApplicationAcceptView(APIView):
                         f"Application cannot be accepted from '{target.status}' state."
                     )
 
+                target._skip_status_signal = True  # type: ignore[attr-defined]
                 target.status = Application.Status.ACCEPTED
                 target.save(update_fields=["status", "updated_at"])
 
@@ -392,6 +602,23 @@ class ApplicationAcceptView(APIView):
         except ProfileServiceUnavailableError as exc:
             logger.warning("Unable to enrich company contact after acceptance: %s", exc)
 
+        if get_event_dispatcher().is_enabled():
+            submit_application_event_async(
+                application_id=str(target.id),
+                student_id=str(target.student_id),
+                challenge_id=str(target.challenge_id),
+                status_value=Application.Status.ACCEPTED,
+                event_context={
+                    "company_id": str(company_id),
+                    "contacts": build_accepted_event_contacts(
+                        student_contact=student_contact,
+                        company_contact=company_contact,
+                        challenge_title=locked_challenge.get("title")
+                        or challenge_data.get("title"),
+                    ),
+                },
+            )
+
         response_data = dict(ApplicationResponseSerializer(target).data)
         response_data["challenge_status"] = locked_challenge.get("status", "IN_PROGRESS")
         response_data["contact_reveal"] = {
@@ -399,3 +626,109 @@ class ApplicationAcceptView(APIView):
             "company": company_contact,
         }
         return Response(response_data, status=status.HTTP_200_OK)
+
+
+class ApplicationRejectView(APIView):
+    """Reject a pending application with mandatory feedback without closing the challenge."""
+
+    permission_classes = [permissions.IsAuthenticated, IsCompanyUser]
+
+    def get_challenge_client(self) -> ChallengeServiceClient:
+        """Obtain a ChallengeServiceClient instance."""
+        return get_challenge_service_client()
+
+    def post(self, request: Request, application_id: Any, *args: Any, **kwargs: Any) -> Response:
+        company_id = _extract_user_id(request)
+        if not company_id:
+            return Response(
+                {"detail": "Unable to determine company identity from token."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        serializer = ApplicationRejectSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        feedback_reason = serializer.validated_data["feedback_reason"]
+
+        target_meta = (
+            Application.objects.filter(pk=application_id)
+            .values("id", "challenge_id")
+            .first()
+        )
+        if target_meta is None:
+            return Response(
+                {"detail": "Application not found."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        _, error_response = _get_owned_challenge_or_error(
+            self.get_challenge_client(),
+            target_meta["challenge_id"],
+            company_id,
+        )
+        if error_response is not None:
+            return error_response
+
+        with transaction.atomic():
+            target = Application.objects.select_for_update().filter(pk=application_id).first()
+            if target is None:
+                return Response(
+                    {"detail": "Application not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if target.status != Application.Status.PENDING:
+                return Response(
+                    {"detail": f"Application cannot be rejected from '{target.status}' state."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            target.status = Application.Status.REJECTED
+            target.feedback_reason = feedback_reason
+            target.save(update_fields=["status", "feedback_reason", "updated_at"])
+
+        return Response(ApplicationResponseSerializer(target).data, status=status.HTTP_200_OK)
+
+
+class ApplicationCancelView(APIView):
+    """Allow an authenticated student to cancel their own pending application (RB-03)."""
+
+    permission_classes = [permissions.IsAuthenticated, IsStudentUser]
+
+    def post(self, request: Request, application_id: Any, *args: Any, **kwargs: Any) -> Response:
+        student_id = _extract_user_id(request)
+        if not student_id:
+            return Response(
+                {"detail": "Unable to determine student identity from token."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        with transaction.atomic():
+            application = Application.objects.select_for_update().filter(pk=application_id).first()
+            if application is None:
+                return Response(
+                    {"detail": "Application not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if str(application.student_id) != str(student_id):
+                return Response(
+                    {"detail": "Forbidden: You can only cancel your own applications."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            if application.status != Application.Status.PENDING:
+                return Response(
+                    {
+                        "detail": (
+                            f"Only PENDING applications can be cancelled "
+                            f"(current status: {application.status})."
+                        )
+                    },
+                    status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+
+            application.status = Application.Status.CANCELLED
+            application.save(update_fields=["status", "updated_at"])
+
+        return Response(ApplicationResponseSerializer(application).data, status=status.HTTP_200_OK)

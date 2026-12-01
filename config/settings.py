@@ -173,8 +173,16 @@ JWT_ISSUER = env("JWT_ISSUER", default="https://auth.conectanexus.ufps.edu.co")
 JWT_AUDIENCES = ["conecta-nexus-gateway", "conecta-nexus-services"]
 
 # Inter-Service Communication Settings
-PROFILE_SERVICE_URL = env("PROFILE_SERVICE_URL", default="http://profile:8000")
+PROFILE_SERVICE_URL = env("PROFILE_SERVICE_URL", default="http://profile:8000").rstrip("/")
 INTERNAL_SERVICE_TOKEN = env("INTERNAL_SERVICE_TOKEN", default="")
-CHALLENGE_SERVICE_URL = env("CHALLENGE_SERVICE_URL", default="http://challenge:8000")
+NOTIFICATION_SERVICE_URL = env(
+    "NOTIFICATION_SERVICE_URL",
+    default="http://notification:8000",
+).rstrip("/")
+NOTIFICATION_SERVICE_TIMEOUT_SECONDS = env.float(
+    "NOTIFICATION_SERVICE_TIMEOUT_SECONDS",
+    default=3.0,
+)
+APPLICATION_EVENT_SECRET = env("APPLICATION_EVENT_SECRET", default="")
 
 

@@ -290,3 +290,77 @@ class ProfileServiceClient:
             "business_name": data.get("business_name"),
             **contact_info,
         }
+
+    def get_student_public_profile(
+        self,
+        student_id: uuid.UUID | str,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """Retrieve a student's academic public profile without private contact channels."""
+        url = f"{self.base_url}/api/v1/profiles/students/{student_id}/public"
+        auth_token = token if token is not None else self.token
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
+
+        response: httpx.Response | None = None
+        last_exception: Exception | None = None
+        total_attempts = self.max_retries + 1
+
+        for attempt in range(total_attempts):
+            try:
+                response = self._client.get(url, headers=headers)
+                if response.status_code >= 500:
+                    if attempt < self.max_retries:
+                        time.sleep(self.backoff_factor * (2**attempt))
+                        continue
+                    raise ProfileServiceUnavailableError(
+                        f"Profile service returned server error {response.status_code}."
+                    )
+                break
+            except (
+                httpx.TimeoutException,
+                httpx.NetworkError,
+                httpx.TransportError,
+            ) as exc:
+                last_exception = exc
+                if attempt < self.max_retries:
+                    time.sleep(self.backoff_factor * (2**attempt))
+                    continue
+                raise ProfileServiceUnavailableError(
+                    "Profile service communication error after "
+                    f"{total_attempts} attempts: {exc}"
+                ) from exc
+
+        if response is None:
+            raise ProfileServiceUnavailableError(
+                f"Profile service unavailable: {last_exception}"
+            )
+
+        if response.status_code == httpx.codes.NOT_FOUND:
+            raise StudentProfileNotFoundError(
+                "Student profile not found for the specified user."
+            )
+        if response.status_code != httpx.codes.OK:
+            raise ProfileServiceUnavailableError(
+                f"Profile service returned unexpected status {response.status_code}."
+            )
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ProfileServiceUnavailableError(
+                "Profile service returned invalid JSON response."
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise ProfileServiceUnavailableError(
+                "Profile service returned an invalid student profile payload."
+            )
+
+        # Strip any private contact fields defensively (Law 1581 / RB-05).
+        return {
+            key: value
+            for key, value in data.items()
+            if key not in {"contact_email", "contact_phone", "email", "phone"}
+        }
