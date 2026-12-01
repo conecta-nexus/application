@@ -3,6 +3,7 @@
 from django.urls import path
 
 from apps.applications.views import (
+    ApplicationAcceptView,
     ApplicationCreateView,
     StudentApplicationDetailView,
     StudentApplicationListView,
@@ -17,5 +18,10 @@ urlpatterns = [
         "<uuid:application_id>/",
         StudentApplicationDetailView.as_view(),
         name="student-application-detail",
+    ),
+    path(
+        "<uuid:application_id>/accept/",
+        ApplicationAcceptView.as_view(),
+        name="application-accept",
     ),
 ]
