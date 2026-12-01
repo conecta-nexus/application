@@ -36,7 +36,7 @@ def test_create_application_handles_concurrent_integrity_error_as_409() -> None:
         }
     )
 
-    respx.get(f"{CHALLENGE_BASE_URL}/api/v1/challenges/{challenge_id}").respond(
+    respx.get(f"{CHALLENGE_BASE_URL}/api/v1/challenges/catalog/{challenge_id}").respond(
         200, json={"id": str(challenge_id), "status": "OPEN"}
     )
     respx.get(
@@ -205,7 +205,7 @@ def test_concurrent_duplicate_create_requests_with_postgres_allow_single_record(
         {"sub": str(student_id), "email": "student@ufps.edu.co", "role": "STUDENT", "is_active": True}
     )
 
-    respx.get(f"{CHALLENGE_BASE_URL}/api/v1/challenges/{challenge_id}").respond(
+    respx.get(f"{CHALLENGE_BASE_URL}/api/v1/challenges/catalog/{challenge_id}").respond(
         200, json={"id": str(challenge_id), "status": "OPEN"}
     )
     respx.get(

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
 import logging
-from typing import Any
 import uuid
+from functools import lru_cache
+from typing import Any
 
-from django.conf import settings
 import httpx
+from django.conf import settings
 
 from apps.applications.exceptions import (
     ChallengeNotFoundError,
@@ -40,10 +40,14 @@ class ChallengeServiceClient:
             return
 
         resolved_base_url = (
-            getattr(settings, "CHALLENGE_SERVICE_URL", "http://challenge:8000")
-            if base_url is None
-            else base_url
-        ).strip().rstrip("/")
+            (
+                getattr(settings, "CHALLENGE_SERVICE_URL", "http://challenge:8000")
+                if base_url is None
+                else base_url
+            )
+            .strip()
+            .rstrip("/")
+        )
         resolved_timeout = (
             timeout_seconds
             if timeout_seconds is not None
@@ -58,6 +62,7 @@ class ChallengeServiceClient:
         self._http_client = httpx.Client(
             base_url=resolved_base_url,
             timeout=httpx.Timeout(resolved_timeout),
+            trust_env=False,
             limits=httpx.Limits(
                 max_connections=self._MAX_CONNECTIONS,
                 max_keepalive_connections=self._MAX_KEEPALIVE_CONNECTIONS,
@@ -75,7 +80,8 @@ class ChallengeServiceClient:
         Raises:
             ChallengeNotFoundError: Challenge not found (404).
             ChallengeNotOpenError: Challenge status is not OPEN (RB-03).
-            ChallengeServiceUnavailableError: Challenge service down, timed out, or invalid payload.
+            ChallengeServiceUnavailableError: Challenge service down, timed out,
+                or returned an invalid payload.
         """
         normalized_id = str(challenge_id)
         endpoint = f"/api/v1/challenges/catalog/{normalized_id}"
@@ -137,7 +143,15 @@ class ChallengeServiceClient:
         """Fetch challenge metadata (owner company_id, title, status) via internal lookup."""
         normalized_id = str(challenge_id)
         endpoint = f"/api/v1/challenges/internal/{normalized_id}"
-        auth_token = token if token is not None else getattr(settings, "INTERNAL_SERVICE_TOKEN", "")
+        auth_token = (
+            token
+            if token is not None
+            else getattr(
+                settings,
+                "INTERNAL_SERVICE_TOKEN",
+                "",
+            )
+        )
         headers: dict[str, str] = {"Accept": "application/json"}
         if auth_token:
             headers["Authorization"] = f"Bearer {auth_token}"
@@ -155,6 +169,7 @@ class ChallengeServiceClient:
             raise ChallengeServiceUnavailableError(
                 f"Challenge service returned HTTP {response.status_code}"
             )
+
         try:
             response.raise_for_status()
             payload = response.json()
@@ -162,10 +177,18 @@ class ChallengeServiceClient:
             raise ChallengeServiceUnavailableError(
                 f"Challenge service returned invalid response: {exc}"
             ) from exc
+
         if not isinstance(payload, dict):
             raise ChallengeServiceUnavailableError(
                 "Challenge service returned an invalid response payload"
             )
+
+        company_id = payload.get("company_id")
+        if not isinstance(company_id, str) or not company_id.strip():
+            raise ChallengeServiceUnavailableError(
+                "Challenge service response does not contain a valid company_id"
+            )
+
         return payload
 
     def lock_challenge_in_progress(
