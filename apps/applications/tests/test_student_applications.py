@@ -170,6 +170,7 @@ def test_student_applications_accepted_detail_includes_company_contact_only(
         json={
             "id": str(application.challenge_id),
             "company_id": str(company_id),
+            "title": "Plataforma IoT Logística",
             "status": "IN_PROGRESS",
         },
     )
@@ -192,6 +193,7 @@ def test_student_applications_accepted_detail_includes_company_contact_only(
 
     assert response.status_code == status.HTTP_200_OK
     payload = response.json()
+    assert payload["challenge_title"] == "Plataforma IoT Logística"
     assert payload["company_contact"] == {
         "business_name": "Acme Technology SAS",
         "name": "Laura Gomez",

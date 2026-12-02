@@ -148,6 +148,8 @@ class StudentApplicationDetailView(APIView):
                 challenge = self.get_challenge_client().get_challenge_internal(
                     application.challenge_id
                 )
+                if isinstance(challenge.get("title"), str) and challenge["title"].strip():
+                    serializer_context["challenge_title"] = challenge["title"].strip()
                 serializer_context["company_contact"] = (
                     self.get_profile_client().get_company_contact(
                         challenge["company_id"]

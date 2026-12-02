@@ -149,7 +149,7 @@ CHALLENGE_SERVICE_URL = env(
 ).rstrip("/")
 CHALLENGE_SERVICE_TIMEOUT_SECONDS = env.float(
     "CHALLENGE_SERVICE_TIMEOUT_SECONDS",
-    default=3.0,
+    default=10.0,
 )
 
 
@@ -174,6 +174,10 @@ JWT_AUDIENCES = ["conecta-nexus-gateway", "conecta-nexus-services"]
 
 # Inter-Service Communication Settings
 PROFILE_SERVICE_URL = env("PROFILE_SERVICE_URL", default="http://profile:8000").rstrip("/")
+PROFILE_SERVICE_TIMEOUT_SECONDS = env.float(
+    "PROFILE_SERVICE_TIMEOUT_SECONDS",
+    default=10.0,
+)
 INTERNAL_SERVICE_TOKEN = env("INTERNAL_SERVICE_TOKEN", default="")
 NOTIFICATION_SERVICE_URL = env(
     "NOTIFICATION_SERVICE_URL",
@@ -181,7 +185,7 @@ NOTIFICATION_SERVICE_URL = env(
 ).rstrip("/")
 NOTIFICATION_SERVICE_TIMEOUT_SECONDS = env.float(
     "NOTIFICATION_SERVICE_TIMEOUT_SECONDS",
-    default=3.0,
+    default=10.0,
 )
 APPLICATION_EVENT_SECRET = env("APPLICATION_EVENT_SECRET", default="")
 

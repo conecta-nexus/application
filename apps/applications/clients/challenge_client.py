@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from functools import lru_cache
 from typing import Any
@@ -51,7 +52,7 @@ class ChallengeServiceClient:
         resolved_timeout = (
             timeout_seconds
             if timeout_seconds is not None
-            else getattr(settings, "CHALLENGE_SERVICE_TIMEOUT_SECONDS", 3.0)
+            else getattr(settings, "CHALLENGE_SERVICE_TIMEOUT_SECONDS", 10.0)
         )
 
         if not resolved_base_url:
@@ -69,6 +70,33 @@ class ChallengeServiceClient:
             ),
             headers={"Accept": "application/json"},
         )
+
+    def _get_with_retries(
+        self,
+        endpoint: str,
+        headers: dict[str, str],
+        *,
+        max_retries: int = 2,
+        backoff_factor: float = 0.25,
+    ) -> httpx.Response:
+        """Issue an idempotent GET with bounded retries on cold-start timeouts or 5xx."""
+        for attempt in range(max_retries + 1):
+            try:
+                response = self._http_client.get(endpoint, headers=headers)
+            except httpx.RequestError as exc:
+                if attempt < max_retries:
+                    time.sleep(backoff_factor * (2**attempt))
+                    continue
+                raise ChallengeServiceUnavailableError(
+                    f"Challenge service request failed: {exc}"
+                ) from exc
+
+            if response.status_code >= httpx.codes.INTERNAL_SERVER_ERROR and attempt < max_retries:
+                time.sleep(backoff_factor * (2**attempt))
+                continue
+            return response
+
+        raise ChallengeServiceUnavailableError("Challenge service request failed after retries")
 
     def validate_open_challenge(
         self,
@@ -89,12 +117,7 @@ class ChallengeServiceClient:
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
-        try:
-            response = self._http_client.get(endpoint, headers=headers)
-        except httpx.RequestError as exc:
-            raise ChallengeServiceUnavailableError(
-                f"Challenge service request failed: {exc}"
-            ) from exc
+        response = self._get_with_retries(endpoint, headers)
 
         if response.status_code == httpx.codes.NOT_FOUND:
             raise ChallengeNotFoundError(normalized_id)
@@ -156,12 +179,7 @@ class ChallengeServiceClient:
         if auth_token:
             headers["Authorization"] = f"Bearer {auth_token}"
 
-        try:
-            response = self._http_client.get(endpoint, headers=headers)
-        except httpx.RequestError as exc:
-            raise ChallengeServiceUnavailableError(
-                f"Challenge service request failed: {exc}"
-            ) from exc
+        response = self._get_with_retries(endpoint, headers)
 
         if response.status_code == httpx.codes.NOT_FOUND:
             raise ChallengeNotFoundError(normalized_id)

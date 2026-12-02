@@ -27,9 +27,9 @@ class ProfileServiceClient:
         self,
         base_url: str | None = None,
         token: str | None = None,
-        timeout: float = 3.0,
+        timeout: float | None = None,
         max_retries: int = 2,
-        backoff_factor: float = 0.2,
+        backoff_factor: float = 0.25,
         client: httpx.Client | None = None,
     ) -> None:
         """Initialize the profile service client.
@@ -51,7 +51,11 @@ class ProfileServiceClient:
             if token is not None
             else getattr(settings, "INTERNAL_SERVICE_TOKEN", "")
         )
-        self.timeout = timeout
+        self.timeout = (
+            float(timeout)
+            if timeout is not None
+            else float(getattr(settings, "PROFILE_SERVICE_TIMEOUT_SECONDS", 10.0))
+        )
         self.max_retries = max_retries
         self.backoff_factor = backoff_factor
 
@@ -253,16 +257,38 @@ class ProfileServiceClient:
         if auth_token:
             headers["Authorization"] = f"Bearer {auth_token}"
 
-        try:
-            response = self._client.get(url, headers=headers)
-        except (
-            httpx.TimeoutException,
-            httpx.NetworkError,
-            httpx.TransportError,
-        ) as exc:
+        response: httpx.Response | None = None
+        last_exception: Exception | None = None
+        total_attempts = self.max_retries + 1
+
+        for attempt in range(total_attempts):
+            try:
+                response = self._client.get(url, headers=headers)
+                if response.status_code >= 500:
+                    if attempt < self.max_retries:
+                        time.sleep(self.backoff_factor * (2**attempt))
+                        continue
+                    raise ProfileServiceUnavailableError(
+                        f"Profile service returned unexpected status {response.status_code}."
+                    )
+                break
+            except (
+                httpx.TimeoutException,
+                httpx.NetworkError,
+                httpx.TransportError,
+            ) as exc:
+                last_exception = exc
+                if attempt < self.max_retries:
+                    time.sleep(self.backoff_factor * (2**attempt))
+                    continue
+                raise ProfileServiceUnavailableError(
+                    f"Profile service communication error: {exc}"
+                ) from exc
+
+        if response is None:
             raise ProfileServiceUnavailableError(
-                f"Profile service communication error: {exc}"
-            ) from exc
+                f"Profile service communication error: {last_exception}"
+            )
 
         if response.status_code == httpx.codes.NOT_FOUND:
             raise ProfileServiceUnavailableError(
