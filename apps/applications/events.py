@@ -36,7 +36,7 @@ class ApplicationEventDispatcher:
         self.timeout = (
             timeout
             if timeout is not None
-            else float(getattr(settings, "NOTIFICATION_SERVICE_TIMEOUT_SECONDS", 3.0))
+            else float(getattr(settings, "NOTIFICATION_SERVICE_TIMEOUT_SECONDS", 10.0))
         )
         self._explicit_client = client is not None
         self._client = client

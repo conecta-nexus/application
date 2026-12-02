@@ -191,6 +191,7 @@ class ApplicationDetailSerializer(serializers.ModelSerializer):
 class StudentApplicationDetailSerializer(serializers.ModelSerializer):
     """Project status-specific fields while shielding private company contacts."""
 
+    challenge_title = serializers.SerializerMethodField()
     company_contact = serializers.SerializerMethodField()
 
     class Meta:
@@ -199,6 +200,7 @@ class StudentApplicationDetailSerializer(serializers.ModelSerializer):
             "id",
             "student_id",
             "challenge_id",
+            "challenge_title",
             "motivation_letter",
             "status",
             "feedback_reason",
@@ -207,6 +209,13 @@ class StudentApplicationDetailSerializer(serializers.ModelSerializer):
             "updated_at",
         )
         read_only_fields = fields
+
+    def get_challenge_title(self, _application: Application) -> str | None:
+        """Return optional resolved challenge title when supplied by the detail view."""
+        title = self.context.get("challenge_title")
+        if isinstance(title, str) and title.strip():
+            return title.strip()
+        return None
 
     def get_company_contact(self, _application: Application) -> dict[str, Any]:
         """Return company contact data supplied by the owner-only view."""
@@ -217,6 +226,8 @@ class StudentApplicationDetailSerializer(serializers.ModelSerializer):
         """Expose feedback or contact data only for the matching terminal state."""
         representation = super().to_representation(instance)
 
+        if not representation.get("challenge_title"):
+            representation.pop("challenge_title", None)
         if instance.status != Application.Status.REJECTED:
             representation.pop("feedback_reason", None)
         if instance.status != Application.Status.ACCEPTED:
